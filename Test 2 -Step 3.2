@@ -1,0 +1,195 @@
+
+import pdfplumber
+
+pdf_path = "/content/msnh_27.pdf"
+
+with pdfplumber.open(pdf_path) as pdf:
+    page = pdf.pages[29]  # Page 30
+
+    print("PAGE TEXT:")
+    print(page.extract_text())
+
+    print("\nWORD POSITIONS:")
+    words = page.extract_words()
+
+    for word in words[:100]:
+        print(
+            word["text"],
+            "x:", round(word["x0"], 1),
+            "y:", round(word["top"], 1)
+        )
+
+
+what this is: code to show how the pdf will be laid out
+result: PAGE TEXT:
+33 foota Road, Bhagirathi Vihar,
+912 New Mehar Nursing Home 110094 12 1730 31.03.2028
+Mustafabad, Delhi
+D-633, Nargis Masjid Road Khadda
+913 Nima Hospital Colony, Jaitpur Extension Part-2, 110044 3 1731 31.03.2025
+Badarpur, New Delhi
+Family Healthcare Centre B-96, Chattarpur Extension, New Delhi
+914 110074 2 1732 31.03.2025
+C4F/247, Ground Floor, Janakpuri, New
+915 Gastro Surgery & Stone Centre 110058 3 1733 31.03.2028
+Delhi
+A 1/2, Kh. No.43/20/1 & 43/21/1,
+916 SRC Medical & Maternity Centre Mangeram Park, Village Poothkalan, 110086 3 1734 31.03.2025
+Delhi
+917 Sunjeevini Surgical Centre 157, Pocket-I, Avantika, Rohini 110086 5 1097/R 31.03.2025
+918 Revive Hospital 5A/2, Tilak Nagar, 110018 13 1377/F 31.03.2025
+A-1, Street No. 1, New Modern
+919 Dewan Nursing Home 110032 10 1735 31.03.2028
+Shahdara, Mandoli Road, Shahdara
+Kids Clinic India Limited (Cloud Plot No.-A-18, Kailash Colony, New
+920 110048 35 1737 31.03.2028
+Nine Hospital) Delhi
+Indian Cancer Institute (A Unit R-57, Greater Kailash Part-1, New Delhi 110048
+921 of Immunity and Beyond LLP) 13 1738 31.03.2025
+D-88, Gali No.-11, Shani Bazar Road,
+922 Dev Putra Hospital 110041 5 1739 31.03.2025
+Shiv Ram Park, Nangloi, Delhi
+Pocket 40, H.No.-43, C.R. Park, New
+923 The Maples Medical Centre 110019 2 1740 31.03.2025
+Delhi
+B-67, Vasant Kunj Enclave, South West
+924 Vasant Hospital 110070 4 1741 31.03.2025
+Delhi
+Plot No.-13, Sector-A/9, Pocket-1, Near
+925 Vinay Hospital 110040 6 1742 31.03.2025
+Budh Bazar, Narela, Delhi
+P-3/237,238,239, Sultanpuri, Near Police
+926 Yaduvanshi Charitable Hospital 110086 15 1743 31.03.2028
+Station, Delhi-110086
+Kalra Hospital Najafgarh (A Unit
+Plot No.3, Village New Roshanpura
+927 of Kalra Hospital SRCNC Pvt. 110043 50 1745 31.03.2025
+Najafgarh,
+Ltd.)
+Vardhman Hospital (A Unit of U-164, Ground Floor, Lampur Road,
+928 Vardhman Health Care) Narela, Delhi 110040 15 1746 31.03.2025
+Om Hospital Plot No.29 & 321, Ishwar Colony, Delhi
+929 Road, Bawana 110039 6 1747 31.03.2025
+Deep Sai Hospital Plot No.4, Pocket E-4, Sector-11, Rohini
+930 110085 3 1748 31.03.2025
+7 Star Healthcare K-108/5, Main Kalindi Kunj Road,
+931 Thokar No.-5, Abul Fazal Enclave, 110025 2 1749 31.03.2025
+Okhla
+Venkateshwar Hospital (Block-2) Sector-18A, Dwarka, New Delhi
+932 110075 100 1750 31.03.2028
+Hira's Multispeciality Hospital 86-A Begumpur Extn. Near Hanuman
+933 Chowk 110086 22 1751 31.03.2025
+Signature Heart and C-2/41A, Service Lane, Yamuna Vihar,
+934 Multispeciality Hospital Delhi 110053 20 1752 31.03.2028
+Laser Stone Hospital C-1/10, Sector-15, Rohini, Delhi
+935 110089 15 1753 31.03.2028
+Godawali Hospital H.No.136-137, Pocket-6, Rohini
+936 110086 6 1754 31.03.2028
+Arogya Hospital Plot No.-32, Kh. No.144, Ladput Road,
+937 Village Kanjhawala 110081 50 1755 31.03.2025
+Siddiqui Nursing Home F-104, Gali No.25, Old Mustafabad,
+938 Delhi 110094 2 1756 31.03.2025
+
+WORD POSITIONS:
+33 x: 190.6 y: 50.8
+foota x: 199.2 y: 50.8
+Road, x: 216.9 y: 50.8
+Bhagirathi x: 236.7 y: 50.8
+Vihar, x: 271.6 y: 50.8
+912 x: 61.8 y: 55.2
+New x: 82.0 y: 55.2
+Mehar x: 98.4 y: 55.2
+Nursing x: 120.7 y: 55.2
+Home x: 148.2 y: 55.2
+110094 x: 330.0 y: 55.2
+12 x: 382.0 y: 55.2
+1730 x: 420.5 y: 55.2
+31.03.2028 x: 461.3 y: 55.2
+Mustafabad, x: 190.6 y: 59.7
+Delhi x: 231.7 y: 59.7
+D-633, x: 190.6 y: 80.9
+Nargis x: 212.3 y: 80.9
+Masjid x: 234.8 y: 80.9
+Road x: 258.6 y: 80.9
+Khadda x: 276.7 y: 80.9
+913 x: 61.8 y: 89.8
+Nima x: 82.0 y: 89.8
+Hospital x: 101.2 y: 89.8
+Colony, x: 190.6 y: 89.8
+Jaitpur x: 216.8 y: 89.8
+Extension x: 240.2 y: 89.8
+Part-2, x: 272.8 y: 89.8
+110044 x: 330.0 y: 89.8
+3 x: 383.8 y: 89.8
+1731 x: 420.5 y: 89.8
+31.03.2025 x: 461.3 y: 89.8
+Badarpur, x: 190.6 y: 98.7
+New x: 223.3 y: 98.7
+Delhi x: 239.7 y: 98.7
+Family x: 82.0 y: 111.5
+Healthcare x: 105.5 y: 111.5
+Centre x: 141.1 y: 111.5
+B-96, x: 190.6 y: 111.5
+Chattarpur x: 207.7 y: 111.5
+Extension, x: 243.7 y: 111.5
+New x: 278.0 y: 111.5
+Delhi x: 294.4 y: 111.5
+914 x: 61.8 y: 118.2
+110074 x: 330.0 y: 118.2
+2 x: 383.8 y: 118.2
+1732 x: 420.5 y: 118.2
+31.03.2025 x: 461.3 y: 118.2
+C4F/247, x: 190.6 y: 136.1
+Ground x: 218.6 y: 136.1
+Floor, x: 245.0 y: 136.1
+Janakpuri, x: 264.8 y: 136.1
+New x: 299.4 y: 136.1
+915 x: 61.8 y: 140.5
+Gastro x: 82.0 y: 140.5
+Surgery x: 104.5 y: 140.5
+& x: 131.0 y: 140.5
+Stone x: 138.3 y: 140.5
+Centre x: 158.0 y: 140.5
+110058 x: 330.0 y: 140.5
+3 x: 383.8 y: 140.5
+1733 x: 420.5 y: 140.5
+31.03.2028 x: 461.3 y: 140.5
+Delhi x: 190.6 y: 145.0
+A x: 190.6 y: 154.0
+1/2, x: 197.5 y: 154.0
+Kh. x: 209.9 y: 154.0
+No.43/20/1 x: 222.7 y: 154.0
+& x: 257.0 y: 154.0
+43/21/1, x: 264.3 y: 154.0
+916 x: 61.8 y: 162.9
+SRC x: 82.0 y: 162.9
+Medical x: 97.7 y: 162.9
+& x: 124.9 y: 162.9
+Maternity x: 132.2 y: 162.9
+Centre x: 165.2 y: 162.9
+Mangeram x: 190.6 y: 162.9
+Park, x: 226.3 y: 162.9
+Village x: 244.2 y: 162.9
+Poothkalan, x: 268.7 y: 162.9
+110086 x: 330.0 y: 162.9
+3 x: 383.8 y: 162.9
+1734 x: 420.5 y: 162.9
+31.03.2025 x: 461.3 y: 162.9
+Delhi x: 190.6 y: 171.7
+917 x: 61.8 y: 185.2
+Sunjeevini x: 82.0 y: 185.2
+Surgical x: 118.0 y: 185.2
+Centre x: 145.6 y: 185.2
+157, x: 190.6 y: 185.2
+Pocket-I, x: 204.3 y: 185.2
+Avantika, x: 233.6 y: 185.2
+Rohini x: 266.0 y: 185.2
+110086 x: 330.0 y: 185.2
+5 x: 383.8 y: 185.2
+1097/R x: 417.0 y: 185.2
+31.03.2025 x: 461.3 y: 185.2
+918 x: 61.8 y: 207.5
+Revive x: 82.0 y: 207.5
+Hospital x: 105.5 y: 207.5
+
+
