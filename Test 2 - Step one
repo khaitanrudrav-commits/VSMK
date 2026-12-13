@@ -1,0 +1,788 @@
+Changes:
+1. Removed automatic Fire Service website crawling.
+2. Added automatic downloading of the official DGHS registration PDF.
+3. Added a manual PDF upload fallback if the government server blocks the download.
+4. Added ZIP upload for 50 certificate files.
+5. Kept the parsing, matching and evaluation functions.
+
+code:
+# %% [markdown]
+# # Valid Till, Phase 1: feasibility test
+#
+# **Question:** can Delhi Fire Service (DFS) fire safety certificates and the health directorate's (DGHS)
+# nursing-home registration list be joined reliably enough to build a useful lookup?
+#
+# **What this notebook does**
+# 1. `self_test()` checks the parsers and matcher on built-in sample text (no internet needed).
+# 2. `run_phase1()` reads manually saved DFS certificate pages from /content/certs_pdf,
+#    obtains the official DGHS PDF separately, parses both and proposes matches. It does not crawl DFS.
+# 3. You hand-label the matches in a CSV, then `evaluate_labels()` applies the decision rules from the brief.
+#
+# **Please read before running**
+# - This version uses local mode only. Save certificate pages manually as HTML/TXT/PDF and upload them
+#    as certs_pdf.zip. The DGHS PDF is downloaded from its official URL, with a manual-upload fallback.
+#    No DFS listing pages or certificate pages are crawled by this script.
+# - You are still responsible for the sites' terms of use. Put a real contact in `CONFIG["user_agent"]`.
+# - The DGHS PDF is an older published snapshot. Check its publication/effective date and do not treat it
+#    as a current live registration lookup. Inspect dghs.head(15) before interpreting matches.
+# - Certificate text with the sample's occupant names is never saved: names after "in the presence of" are not kept.
+
+# %%
+# Core imports and configuration
+import hashlib
+import io
+import os
+import re
+import time
+import urllib.robotparser
+from datetime import date, datetime, timedelta
+from urllib.parse import urlencode, urljoin, urlparse
+
+import pandas as pd
+import pdfplumber
+import requests
+from bs4 import BeautifulSoup
+from dateutil.relativedelta import relativedelta
+from rapidfuzz import fuzz
+
+CONFIG = dict(
+    # Listing of DFS documents on the Delhi "Dastavez" site (the filter URL is in the DFS site menu)
+    listing_base="https://delhi.gov.in/centralized-cos",
+    domain="DFS",
+    filter_field="title",            # "title", "subject" or "pdf_content"
+    search_terms=["hospital", "nursing home", "maternity", "clinic"],
+    max_listing_pages=5,             # pages fetched per search term
+    sample_size=50,                  # hospital-like certificates to collect
+    max_fetches=250,                 # hard cap on documents fetched, to stay polite
+    seed_urls=[],                    # paste node or PDF URLs here to skip discovery
+    local_cert_dir="/content/certs_pdf",  # upload certs_pdf.zip in Colab; no website crawling
+    proceed_if_robots_unreadable=False,  # only set True after YOU confirmed in a browser that crawling is permitted
+    dghs_pdf_url="https://dgehs.delhi.gov.in/sites/default/files/inline-files/msnh_27.pdf",
+    dghs_local_path="/content/msnh_27.pdf",  # downloaded automatically from the official DGHS URL, or upload it
+    delay_seconds=1.5,
+    verify_ssl=True,                 # set False only if a government cert error blocks you
+    cache_dir="cache",
+    user_agent="ValidTillFeasibility/0.2 (manual/local research; contact: YOUR_EMAIL_HERE)",
+    # matching thresholds (tune after you see the review file)
+    high_threshold=88,
+    low_threshold=70,
+    margin=8,
+)
+
+HEALTH_WORDS = [
+    "hospital", "nursing home", "nursing", "clinic", "maternity", "neonatal", "medical centre",
+    "medical center", "healthcare", "health care", "polyclinic", "diagnostic", "dispensary",
+    "trauma", "surgical", "eye centre", "eye center", "dental",
+]
+GENERIC_NAME_WORDS = {
+    "the", "m", "s", "ms", "mrs", "mr", "dr", "shri", "sh", "smt", "and", "pvt", "private", "ltd",
+    "limited", "hospital", "hospitals", "nursing", "home", "homes", "clinic", "centre", "center",
+    "medical", "health", "care", "healthcare", "new", "block", "unit", "wing", "building",
+}
+
+# %% [markdown]
+# ## Fetching (cached, polite)
+
+# %%
+_session = requests.Session()
+
+
+def check_robots(url, cfg=CONFIG):
+    """Returns (verdict, detail). verdict is 'allowed', 'disallowed' or 'unreadable'.
+
+    Note: Python's built-in parser treats an HTTP 401/403 on robots.txt as "everything disallowed", which can be a
+    server blocking scripts rather than a real rule. We report that case separately as 'unreadable'.
+    """
+    p = urlparse(url)
+    robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
+    try:
+        r = _session.get(robots_url, headers={"User-Agent": cfg["user_agent"]}, timeout=20, verify=cfg["verify_ssl"])
+    except Exception as e:  # noqa: BLE001
+        return "unreadable", f"could not fetch {robots_url}: {e}"
+    if r.status_code == 404:
+        return "allowed", "no robots.txt (HTTP 404)"
+    if r.status_code != 200:
+        return "unreadable", f"{robots_url} returned HTTP {r.status_code}"
+    lines = r.text.splitlines()
+    rp = urllib.robotparser.RobotFileParser()
+    rp.parse(lines)
+    rules = [l.strip() for l in lines if l.strip().lower().startswith(("user-agent", "disallow", "allow", "crawl-delay"))][:15]
+    ok = rp.can_fetch(cfg["user_agent"], url)
+    return ("allowed" if ok else "disallowed"), ("; ".join(rules) or "(empty robots.txt)")
+
+
+GUIDANCE = (
+    "\nOptions that respect the sites' rules:\n"
+    "  1. Open the pages in your browser, download about 50 hospital / nursing-home certificate PDFs by hand, put them "
+    "in a folder, and set CONFIG['local_cert_dir'] to that folder (also download the DGHS PDF and set "
+    "CONFIG['dghs_local_path']). Phase 1 only needs a small sample.\n"
+    "  2. Email or file an RTI with the Delhi Fire Service / health directorate asking for the certificate and "
+    "registration data in a structured form, and say what it is for.\n"
+)
+
+
+def ensure_robots(urls, cfg=CONFIG):
+    for u in urls:
+        verdict, detail = check_robots(u, cfg)
+        print(f"  {u}\n    -> {verdict}: {detail}")
+        if verdict == "disallowed":
+            raise RuntimeError("robots.txt disallows fetching this URL, so the crawl stops here." + GUIDANCE)
+        if verdict == "unreadable" and not cfg["proceed_if_robots_unreadable"]:
+            raise RuntimeError(
+                "Could not read robots.txt (see the line above). Open that robots.txt in your browser. If it contains no "
+                "rule against these paths you may set CONFIG['proceed_if_robots_unreadable'] = True. If it disallows them, "
+                "do not crawl." + GUIDANCE)
+
+
+def sample_urls_for_robots(urls):
+    """One URL per (host, first path segment), so each distinct area is checked."""
+    seen, out = set(), []
+    for u in urls:
+        p = urlparse(u)
+        parts = p.path.split("/")
+        key = (p.netloc, parts[1] if len(parts) > 1 else "")
+        if key not in seen:
+            seen.add(key)
+            out.append(u)
+    return out
+
+
+def discover_local(folder):
+    exts = (".pdf", ".txt", ".html", ".htm")
+    return [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.lower().endswith(exts)]
+
+
+def fetch(url, binary=False, cfg=CONFIG):
+    """GET with on-disk cache, delay and retries. Returns text or bytes."""
+    os.makedirs(cfg["cache_dir"], exist_ok=True)
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    path = os.path.join(cfg["cache_dir"], key + (".bin" if binary else ".txt"))
+    if os.path.exists(path):
+        if binary:
+            with open(path, "rb") as f:
+                return f.read()
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    last_err = None
+    for attempt in range(3):
+        try:
+            time.sleep(cfg["delay_seconds"])
+            r = _session.get(url, headers={"User-Agent": cfg["user_agent"]}, timeout=40,
+                             verify=cfg["verify_ssl"])
+            r.raise_for_status()
+            data = r.content if binary else r.text
+            if binary:
+                with open(path, "wb") as f:
+                    f.write(data)
+            else:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(data)
+            return data
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"fetch failed for {url}: {last_err}")
+
+
+# %% [markdown]
+# ## Discovering certificate URLs from the DFS listing
+#
+# The listing is a Drupal-style filtered page. This code asks for `title=<term>` with the DFS domain filter, then
+# collects every link that looks like `/node/123` or `...pdf`. If it finds nothing, open `listing_url(...)` in your
+# browser, view source, and adjust `extract_links`, or paste URLs into `CONFIG["seed_urls"]`.
+
+# %%
+def listing_url(term, page, cfg=CONFIG):
+    params = {
+        "field_cos_no_value": "",
+        "title": "",
+        "field_cos_type_target_id_1": "All",
+        "field_date_value": "",
+        "field_date_value_1": "",
+        "field_domain_id_value": cfg["domain"],
+        "field_pdf_content_value": "",
+        "field_subject_value": "",
+    }
+    key = {"title": "title", "subject": "field_subject_value",
+           "pdf_content": "field_pdf_content_value"}[cfg["filter_field"]]
+    params[key] = term
+    if page:
+        params["page"] = page
+    return cfg["listing_base"] + "?" + urlencode(params)
+
+
+def extract_links(html, base_url):
+    soup = BeautifulSoup(html, "lxml")
+    out, seen = [], set()
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base_url, a["href"])
+        if re.search(r"/node/\d+", href) or href.lower().split("?")[0].endswith(".pdf"):
+            if href not in seen:
+                seen.add(href)
+                out.append(href)
+    return out
+
+
+def discover_urls(cfg=CONFIG):
+    if cfg["seed_urls"]:
+        return list(cfg["seed_urls"])
+    found, seen = [], set()
+    for term in cfg["search_terms"]:
+        for page in range(cfg["max_listing_pages"]):
+            url = listing_url(term, page, cfg)
+            try:
+                html = fetch(url, cfg=cfg)
+            except Exception as e:  # noqa: BLE001
+                print(f"  listing fetch failed ({term}, page {page}): {e}")
+                break
+            links = [u for u in extract_links(html, url) if u not in seen]
+            print(f"  term={term!r} page={page}: {len(links)} new links")
+            if not links:
+                break
+            for u in links:
+                seen.add(u)
+                found.append(u)
+    return found
+
+
+# %% [markdown]
+# ## Parsing a fire safety certificate
+
+# %%
+WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+DATE_RE = r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})"
+
+
+def _to_date(d, m, y):
+    try:
+        return datetime(int(y), int(m), int(d)).date()
+    except ValueError:
+        return None
+
+
+def clean_ws(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def split_name_address(entity):
+    m = re.match(r"^(.*?)\s+at\s+(.*)$", entity, flags=re.I)
+    if m:
+        return m.group(1).strip(" ,-"), m.group(2).strip(" ,")
+    return entity.strip(), ""
+
+
+def extract_pin(text):
+    m = re.search(r"\b(1\d{5})\b", text or "")  # Delhi PIN codes start with 11
+    return m.group(1) if m else None
+
+
+def parse_certificate(text):
+    """Parse certificate text. Never stores names of people present at inspection."""
+    t = clean_ws(text)
+    rec = dict(is_fsc=False, name=None, address=None, occupancy=None, inspection_date=None,
+               effective_date=None, validity_years=None, expiry_date=None, issue_date=None,
+               application_id=None)
+    # Menu text on saved web pages also says "Fire Safety Certificate", so require the certificate's own wording too.
+    if not (re.search(r"FIRE SAFETY CERTIFICATE", t, flags=re.I) and re.search(r"Certified that", t, flags=re.I)):
+        return rec
+    rec["is_fsc"] = True
+
+    m = re.search(r"Certified that\s+(?:the\s+)?(.+?)\s+(?:comprised of|comprising|consisting of)\b", t, flags=re.I)
+    if m:
+        rec["name"], rec["address"] = split_name_address(m.group(1))
+
+    m = re.search(r"occupancy class\s*(.*?)\s*with effect from", t, flags=re.I)
+    if m and m.group(1).strip():
+        rec["occupancy"] = m.group(1).strip()
+
+    m = re.search(r"Fire Service on\s*" + DATE_RE, t, flags=re.I)
+    if m:
+        rec["inspection_date"] = _to_date(m.group(1), m.group(2), m.group(3))
+
+    m = re.search(r"with effect from\s*" + DATE_RE, t, flags=re.I)
+    if m:
+        rec["effective_date"] = _to_date(m.group(1), m.group(2), m.group(3))
+
+    m = re.search(r"for a period of\s*(\d+|one|two|three|four|five)\s*(?:\(\d+\)\s*)?(?:years?|yrs?)", t, flags=re.I)
+    if m:
+        v = m.group(1).lower()
+        rec["validity_years"] = int(v) if v.isdigit() else WORD_NUM[v]
+
+    m = re.search(r"Issued on\s*" + DATE_RE, t, flags=re.I)
+    if m:
+        rec["issue_date"] = _to_date(m.group(1), m.group(2), m.group(3))
+
+    m = re.search(r"Application ID\.?\s*(\d{8,})", t, flags=re.I)
+    if m:
+        rec["application_id"] = m.group(1)
+
+    if rec["effective_date"] and rec["validity_years"]:
+        # Convention to verify against the Delhi Fire Service Rules: expiry = effective date + N years - 1 day
+        rec["expiry_date"] = rec["effective_date"] + relativedelta(years=rec["validity_years"]) - timedelta(days=1)
+    return rec
+
+
+def page_fields(page_text):
+    """Fields shown on a DFS node page (title, complaint number, issue date)."""
+    t = page_text
+    out = {}
+    m = re.search(r"Subject/Title\s*(.+?)\s*COS/Comp\.\s*No\.", t, flags=re.S)
+    if m:
+        out["title"] = clean_ws(m.group(1))
+    m = re.search(r"COS/Comp\.\s*No\.\s*(\S+)", t)
+    if m:
+        out["comp_no"] = m.group(1)
+    return out
+
+
+def get_document_text(url, cfg=CONFIG):
+    if not url.startswith("http"):  # local file
+        if url.lower().endswith(".pdf"):
+            with pdfplumber.open(url) as pdf:
+                return "\n".join((pg.extract_text() or "") for pg in pdf.pages), {}
+        with open(url, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+        if url.lower().endswith((".html", ".htm")):
+            raw = BeautifulSoup(raw, "lxml").get_text("\n")
+        return raw, page_fields(raw)
+    if url.lower().split("?")[0].endswith(".pdf"):
+        data = fetch(url, binary=True, cfg=cfg)
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            return "\n".join((p.extract_text() or "") for p in pdf.pages), {}
+    html = fetch(url, cfg=cfg)
+    text = BeautifulSoup(html, "lxml").get_text("\n")
+    return text, page_fields(text)
+
+
+def looks_like_health_facility(name, title=None):
+    hay = f"{name or ''} {title or ''}".lower()
+    return any(w in hay for w in HEALTH_WORDS)
+
+
+def status_as_of(expiry, today=None, soon_days=180):
+    today = today or date.today()
+    if expiry is None:
+        return "unknown"
+    if expiry < today:
+        return "expired"
+    if expiry <= today + timedelta(days=soon_days):
+        return "expiring_soon"
+    return "valid"
+
+
+# %% [markdown]
+# ## Parsing the DGHS registration list
+#
+# Two strategies, both tried: table extraction (best if the PDF has ruled tables) and a text-line fallback.
+# `load_dghs` keeps whichever finds more rows and prints both counts. **Always look at `dghs.head(15)`** to check
+# the columns landed in the right place.
+
+# %%
+ROW_TAIL = re.compile(r"(?P<pin>\b\d{6}\b)\s+(?P<beds>\d{1,3})\s+(?P<reg>\d{1,6})\s+(?P<valid>\d{2}[.\-/]\d{2}[.\-/]\d{4})\s*$")
+VALID_DATE = re.compile(r"^\d{2}[.\-/]\d{2}[.\-/]\d{4}$")
+
+
+def _parse_valid(s):
+    m = re.match(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})", s or "")
+    return _to_date(m.group(1), m.group(2), m.group(3)) if m else None
+
+
+def parse_dghs_table_rows(rows):
+    """rows: list of lists of cell strings. Maps columns from the right: ... name, address, pin, beds, reg, validity."""
+    out = []
+    for r in rows:
+        cells = [clean_ws(c) for c in r if c is not None]
+        cells = [c for c in cells if c != ""]
+        if len(cells) < 6 or not VALID_DATE.match(cells[-1]):
+            continue
+        pin, beds, reg, valid = cells[-4], cells[-3], cells[-2], cells[-1]
+        if not re.fullmatch(r"\d{6}", pin):
+            continue
+        address, name = cells[-5], cells[-6]
+        out.append(dict(name=name.lstrip("*").strip(), address=address, pin=pin, beds=beds, reg_no=reg,
+                        valid_till=_parse_valid(valid), name_address=clean_ws(f"{name.lstrip('*')} {address}"),
+                        source="table"))
+    return out
+
+
+def parse_dghs_lines(lines):
+    """Text fallback: accumulate lines until one ends with '<pin> <beds> <reg> <dd.mm.yyyy>'."""
+    out, buf = [], []
+    for line in lines:
+        line = clean_ws(line)
+        if not line or re.search(r"LIST OF REGISTERED|VALIDITY OF REGISTRATION", line, flags=re.I):
+            continue
+        m = ROW_TAIL.search(line)
+        if not m:
+            buf.append(line)
+            continue
+        head = line[:m.start()].strip()
+        body = clean_ws(" ".join(buf + [head]))
+        body = re.sub(r"^\d{1,4}\s+", "", body).lstrip("*").strip()  # drop serial number
+        out.append(dict(name="", address="", pin=m.group("pin"), beds=m.group("beds"), reg_no=m.group("reg"),
+                        valid_till=_parse_valid(m.group("valid")), name_address=body, source="text"))
+        buf = []
+    return out
+
+
+def load_dghs(cfg=CONFIG):
+    if cfg["dghs_local_path"]:
+        with open(cfg["dghs_local_path"], "rb") as f:
+            data = f.read()
+    else:
+        data = fetch(cfg["dghs_pdf_url"], binary=True, cfg=cfg)
+    table_rows, lines = [], []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            for tbl in page.extract_tables() or []:
+                table_rows.extend(tbl)
+            lines.extend((page.extract_text() or "").split("\n"))
+    a, b = parse_dghs_table_rows(table_rows), parse_dghs_lines(lines)
+    print(f"DGHS rows parsed: table mode={len(a)}, text mode={len(b)}")
+    rows = a if len(a) >= len(b) else b
+    df = pd.DataFrame(rows)
+    if df.empty:
+        raise RuntimeError("No DGHS rows parsed. Inspect the PDF and adjust parse_dghs_* functions.")
+    return df
+
+
+# %% [markdown]
+# ## Matching
+#
+# Score = 45% name similarity + 35% whole-string similarity + 20% PIN-code agreement. A PIN mismatch caps the
+# score below the "confident" threshold. Only a top score above `high_threshold` *and* a clear margin over the runner-up
+# counts as a confident match. Everything else is a candidate for human review.
+
+# %%
+def norm_text(s):
+    s = (s or "").lower().replace("&", " and ")
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return clean_ws(s)
+
+
+def name_core(s):
+    toks = [t for t in norm_text(s).split() if t not in GENERIC_NAME_WORDS]
+    return " ".join(toks) if toks else norm_text(s)
+
+
+def score_pair(c_name_core, c_full, c_pin, d_name_core, d_full, d_pin, d_has_name=True):
+    """0-100. If the DGHS row has no separate name column, compare the certificate's name to the whole row."""
+    if d_has_name:
+        s_name = 0.5 * fuzz.token_set_ratio(c_name_core, d_name_core) + 0.5 * fuzz.token_sort_ratio(c_name_core, d_name_core)
+    else:
+        s_name = fuzz.token_set_ratio(c_name_core, d_full)
+    s_full = 0.5 * fuzz.token_set_ratio(c_full, d_full) + 0.5 * fuzz.token_sort_ratio(c_full, d_full)
+    if c_pin and d_pin:
+        s_pin = 100 if c_pin == d_pin else 0
+    else:
+        s_pin = 50
+    return 0.45 * s_name + 0.35 * s_full + 0.20 * s_pin
+
+
+def match_certificates(certs, dghs, cfg=CONFIG, topn=3):
+    d_full = [norm_text(x) for x in dghs["name_address"]]
+    d_core = [name_core(n) if n else "" for n in dghs["name"].fillna("")]
+    d_pin = [p if isinstance(p, str) else None for p in dghs["pin"]]
+    results = []
+    for _, c in certs.iterrows():
+        c_core = name_core(c["name"])
+        c_full = norm_text(f"{c['name']} {c['address']}")
+        c_pin = extract_pin(c["address"])
+        scored = sorted(((score_pair(c_core, c_full, c_pin, d_core[i], d_full[i], d_pin[i], bool(d_core[i])), i)
+                         for i in range(len(d_full))), reverse=True)[:topn]
+        top1 = scored[0][0] if scored else 0
+        top2 = scored[1][0] if len(scored) > 1 else 0
+        if top1 >= cfg["high_threshold"] and (top1 - top2) >= cfg["margin"]:
+            status = "confident"
+        elif top1 >= cfg["low_threshold"]:
+            status = "candidate"
+        else:
+            status = "none"
+        results.append(dict(scored=scored, status=status))
+    return results
+
+
+def build_review_table(certs, dghs, results):
+    rows = []
+    for (_, c), res in zip(certs.iterrows(), results):
+        row = dict(cert_id=c.get("application_id") or c.get("url"), cert_name=c["name"], cert_address=c["address"],
+                   fsc_expiry=c["expiry_date"], fsc_status=c["fsc_status"], cert_url=c.get("url"),
+                   match_status=res["status"])
+        for k in range(3):
+            if k < len(res["scored"]):
+                score, i = res["scored"][k]
+                d = dghs.iloc[i]
+                row[f"cand{k+1}_score"] = round(score, 1)
+                row[f"cand{k+1}_name_address"] = d["name_address"]
+                row[f"cand{k+1}_pin"] = d["pin"]
+                row[f"cand{k+1}_valid_till"] = d["valid_till"]
+        row["human_label"] = ""   # fill with 1, 2, 3 (which candidate is the same facility) or none
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# %% [markdown]
+# ## Run the test
+
+# %%
+def prepare_local_inputs(cfg=CONFIG):
+    """Prepare local certificate files and the separate DGHS PDF. Does not crawl DFS pages."""
+    local_dir = cfg["local_cert_dir"]
+    os.makedirs(local_dir, exist_ok=True)
+
+    # If the certificate folder is empty, let the user upload a ZIP in Google Colab.
+    if not discover_local(local_dir):
+        print("Upload certs_pdf.zip containing your manually saved certificate HTML/TXT/PDF files.")
+        try:
+            from google.colab import files as colab_files
+            import zipfile
+            uploaded = colab_files.upload()
+            zip_names = [name for name in uploaded if name.lower().endswith(".zip")]
+            if not zip_names:
+                raise RuntimeError("No ZIP uploaded. Upload certs_pdf.zip and run this cell again.")
+            with zipfile.ZipFile(zip_names[0]) as zf:
+                zf.extractall(local_dir)
+            # Flatten a single nested certs_pdf folder if the ZIP contains one.
+            nested = os.path.join(local_dir, "certs_pdf")
+            if os.path.isdir(nested) and not discover_local(local_dir):
+                for name in os.listdir(nested):
+                    src = os.path.join(nested, name)
+                    dst = os.path.join(local_dir, name)
+                    if os.path.isfile(src):
+                        os.replace(src, dst)
+            if not discover_local(local_dir):
+                raise RuntimeError("The ZIP was extracted, but no .pdf, .html, .htm or .txt files were found.")
+        except ImportError as e:
+            raise RuntimeError(
+                f"Certificate folder {local_dir} is empty. In Colab, upload certs_pdf.zip; "
+                "outside Colab, extract your files into that folder yourself."
+            ) from e
+
+    # Fetch the official DGHS PDF once. If the server blocks automated download, request manual upload.
+    pdf_path = cfg["dghs_local_path"]
+    if not pdf_path or not os.path.isfile(pdf_path):
+        pdf_path = pdf_path or "/content/msnh_27.pdf"
+        os.makedirs(os.path.dirname(pdf_path) or ".", exist_ok=True)
+        try:
+            response = requests.get(
+                cfg["dghs_pdf_url"],
+                headers={"User-Agent": cfg["user_agent"], "Referer": "https://dgehs.delhi.gov.in/"},
+                timeout=45,
+            )
+            response.raise_for_status()
+            if not response.content.startswith(b"%PDF"):
+                raise RuntimeError("The DGHS server response was not a PDF file.")
+            with open(pdf_path, "wb") as f:
+                f.write(response.content)
+            print(f"Downloaded official DGHS registration PDF to: {pdf_path}")
+        except Exception as e:
+            print(f"Automatic DGHS PDF download failed: {e}")
+            print("Please upload the official msnh_27.pdf when prompted.")
+            try:
+                from google.colab import files as colab_files
+                uploaded = colab_files.upload()
+                pdf_names = [name for name in uploaded if name.lower().endswith(".pdf")]
+                if not pdf_names:
+                    raise RuntimeError("No PDF uploaded. Upload msnh_27.pdf and rerun.")
+                chosen = pdf_names[0]
+                with open(pdf_path, "wb") as f:
+                    f.write(uploaded[chosen])
+            except ImportError as ie:
+                raise RuntimeError(
+                    "Could not download the DGHS PDF automatically. Download it in your browser from "
+                    + cfg["dghs_pdf_url"] + f" and save it as {pdf_path}."
+                ) from ie
+    cfg["dghs_local_path"] = pdf_path
+    print(f"Certificate files found: {len(discover_local(local_dir))}")
+    print(f"DGHS PDF: {pdf_path} ({os.path.getsize(pdf_path):,} bytes)")
+
+
+# %%
+def run_phase1(cfg=CONFIG):
+    prepare_local_inputs(cfg)
+    local = cfg["local_cert_dir"]
+    to_check = []
+    if not local:
+        to_check.append(cfg["listing_base"])
+    if not cfg["dghs_local_path"]:
+        to_check.append(cfg["dghs_pdf_url"])
+    if to_check:
+        print("Checking robots.txt before any crawling:")
+        ensure_robots(to_check, cfg)
+
+    if local:
+        urls = discover_local(local)
+        print(f"\nLocal mode: {len(urls)} files in {local}")
+    else:
+        print("\nDiscovering certificate URLs...")
+        urls = discover_urls(cfg)
+        print(f"{len(urls)} candidate URLs")
+        if urls:
+            print("Checking robots.txt for the certificate locations:")
+            ensure_robots(sample_urls_for_robots(urls), cfg)
+
+    certs, seen, fetched, parsed_fsc = [], set(), 0, 0
+    for u in urls:
+        if len(certs) >= cfg["sample_size"] or fetched >= cfg["max_fetches"]:
+            break
+        fetched += 1
+        try:
+            text, fields = get_document_text(u, cfg)
+        except Exception as e:  # noqa: BLE001
+            print("  skip", u, e)
+            continue
+        rec = parse_certificate(text)
+        if not rec["is_fsc"]:
+            continue
+        parsed_fsc += 1
+        if not looks_like_health_facility(rec["name"], fields.get("title")):
+            continue
+        key = rec["application_id"] or u
+        if key in seen:
+            continue
+        seen.add(key)
+        rec.update(url=u, title=fields.get("title"), comp_no=fields.get("comp_no"))
+        rec["fsc_status"] = status_as_of(rec["expiry_date"])
+        certs.append(rec)
+    certs = pd.DataFrame(certs)
+    print(f"\nFetched {fetched} documents, {parsed_fsc} were fire safety certificates, "
+          f"{len(certs)} look like hospitals/nursing homes.")
+    if certs.empty:
+        raise RuntimeError("No hospital-like certificates found. See the notes in the discovery cell.")
+
+    ok = certs["expiry_date"].notna().mean()
+    print(f"Expiry date parsed for {ok:.0%} of hospital-like certificates (target: 90% or more)")
+    for col in ["name", "address", "effective_date", "validity_years", "application_id", "occupancy"]:
+        print(f"  {col:16s} parsed: {certs[col].notna().mean():.0%}")
+    certs.drop(columns=["is_fsc"]).to_csv("fsc_sample.csv", index=False)
+
+    print("\nLoading DGHS list...")
+    dghs = load_dghs(cfg)
+    today = date.today()
+    stale = (dghs["valid_till"].dropna() < today).mean()
+    print(f"DGHS rows: {len(dghs)}; latest validity date in list: {dghs['valid_till'].max()}; "
+          f"{stale:.0%} of rows show a validity date already past")
+    dghs.to_csv("dghs_rows.csv", index=False)
+
+    print("\nMatching...")
+    results = match_certificates(certs, dghs, cfg)
+    review = build_review_table(certs, dghs, results)
+    review.to_csv("match_review.csv", index=False)
+    print(review["match_status"].value_counts().to_string())
+    print("\nNext: open match_review.csv, fill human_label (1/2/3/none) for every row, then run evaluate_labels().")
+    return certs, dghs, review
+
+
+# %% [markdown]
+# ## Score your hand labels against the brief's decision rules
+
+# %%
+def evaluate_labels(path="match_review.csv", certs=None, cfg=CONFIG):
+    df = pd.read_csv(path, dtype=str).fillna("")
+    df = df[df["human_label"].str.lower().isin(["1", "2", "3", "none"])]
+    n = len(df)
+    if n == 0:
+        print("No labelled rows found. Fill human_label with 1, 2, 3 or none.")
+        return
+    truth_match = df["human_label"].isin(["1", "2", "3"])
+    conf = df["match_status"] == "confident"
+    correct_conf = conf & (df["human_label"] == "1")
+    precision = correct_conf.sum() / conf.sum() if conf.sum() else float("nan")
+    coverage = truth_match.mean()
+    recall = correct_conf.sum() / truth_match.sum() if truth_match.sum() else float("nan")
+    print(f"Labelled rows: {n}")
+    print(f"Certificates with a true DGHS match (coverage): {coverage:.0%}")
+    print(f"Confident matches: {int(conf.sum())}, correct: {int(correct_conf.sum())}  -> precision {precision:.0%}")
+    print(f"Recall of confident matches among true matches: {recall:.0%}")
+    print("\nDecision rules from the brief:")
+    if certs is not None and "expiry_date" in certs:
+        ok = certs["expiry_date"].notna().mean()
+        print(f"  Parse success >= 90%:   {'OK' if ok >= 0.9 else 'FIX THE PARSER FIRST'} ({ok:.0%})")
+    if conf.sum() == 0:
+        print("  Match precision >= 90%: no confident matches yet; lower high_threshold or review candidates")
+    else:
+        print(f"  Match precision >= 90%: {'OK' if precision >= 0.9 else 'SHOW CANDIDATES ONLY, never a joined status'} ({precision:.0%})")
+    if coverage < 0.3:
+        print(f"  Coverage >= 30%:        LOW ({coverage:.0%}). Check how stale the DGHS list is; try a newer list; "
+              "if still low, pivot to a fire-certificate-only expiry tracker.")
+    else:
+        print(f"  Coverage >= 30%:        OK ({coverage:.0%})")
+
+
+# %% [markdown]
+# ## Offline self-test (run this first)
+#
+# Uses made-up certificates and registration rows shaped like the real ones. If this passes, the parsing and matching
+# logic works. It says nothing about whether the live pages and PDF look the way the code expects.
+
+# %%
+SAMPLE_CERT = """1. 2. 3. 4. 5. 6. 7. FIRE SAFETY CERTIFICATE Certified that the Nursing Home - Sunrise Hospital New Block at
+Sector 18A, Phase-2, Dwarka, New Delhi-110075 comprised of Basement + Ground + 4 Upper Floors occupancy running at All
+Floors owned/occupied by Sunrise Hospital have complied with the fire prevention and fire safety requirements in accordance
+with Rule 33 of the Delhi Fire Service Rules, 2010 and verified by the officers concerned of Fire Service on 11/12/2025 in
+the presence of Sh. Example Person and that the building/premises is fit for occupancy class Group C Institutional :
+Sub-Division C-1 with effect from 23-12-2025 for a period of 03 Years in accordance with Rule 36 unless renewed under Rule 37.
+Issued on 23-12-2025 at New Delhi by: Dy.Chief Fire Officer Application ID. 52025122300892 Dated: 23-12-2025"""
+
+SAMPLE_CERT_WORDS = """FIRE SAFETY CERTIFICATE Certified that the Shivalik Eye & Dental Centre at 10/11B, Pocket-D, Ashok Vihar
+Phase-III, Delhi-110052 comprised of Ground + 1 floor occupancy ... fit for occupancy class with effect from 05-04-2026
+for a period of Three Years in accordance with Rule 36. Application ID. 52026040500111 Dated: 05-04-2026"""
+
+SAMPLE_NON_FSC = "Order regarding transfer of officers"
+
+SAMPLE_DGHS_LINES = [
+    "LIST OF REGISTERED FUNCTIONAL NURSING HOMES WITH DETAILS OF VALIDITY OF REGISTRATION",
+    "37 Sunrise Hospital Plot 5, Sector 18A, Dwarka 110075 30 2210 31.03.2026",
+    "38 *Shivalik Clinic Eye and Dental Center 10/11B, Pocket-D, Ashok Vihar, Phase III 110052 5 1395 31.03.2019",
+    "39 Sharma Nursing Home B-12, Rohini Sector 5",
+    "Delhi 110085 10 1320 31.03.2021",
+    "40 Sharma Nursing Home 22, Lajpat Nagar II 110024 12 1500 31.03.2022",
+]
+
+
+def self_test():
+    c1 = parse_certificate(SAMPLE_CERT)
+    assert c1["is_fsc"] and c1["name"].startswith("Nursing Home - Sunrise Hospital"), c1
+    assert c1["address"].startswith("Sector 18A"), c1
+    assert c1["effective_date"] == date(2025, 12, 23) and c1["validity_years"] == 3, c1
+    assert c1["expiry_date"] == date(2028, 12, 22), c1
+    assert c1["application_id"] == "52025122300892" and c1["occupancy"].startswith("Group C"), c1
+    assert extract_pin(c1["address"]) == "110075"
+
+    c2 = parse_certificate(SAMPLE_CERT_WORDS)
+    assert c2["validity_years"] == 3 and c2["expiry_date"] == date(2029, 4, 4), c2
+    assert not parse_certificate(SAMPLE_NON_FSC)["is_fsc"]
+    assert looks_like_health_facility(c1["name"]) and not looks_like_health_facility("CNG Filling Station")
+    assert status_as_of(date(2020, 1, 1), today=date(2026, 1, 1)) == "expired"
+    assert status_as_of(date(2026, 3, 1), today=date(2026, 1, 1)) == "expiring_soon"
+
+    rows = parse_dghs_lines(SAMPLE_DGHS_LINES)
+    assert len(rows) == 4, rows
+    assert rows[1]["pin"] == "110052" and rows[1]["valid_till"] == date(2019, 3, 31), rows[1]
+    assert rows[2]["name_address"].startswith("Sharma Nursing Home B-12"), rows[2]
+
+    t_rows = parse_dghs_table_rows([
+        ["Sl", "Name", "Address", "PIN", "Beds", "Reg", "Valid"],
+        ["37", "Sunrise Hospital", "Plot 5, Sector 18A, Dwarka", "110075", "30", "2210", "31.03.2026"],
+    ])
+    assert len(t_rows) == 1 and t_rows[0]["name"] == "Sunrise Hospital", t_rows
+
+    dghs = pd.DataFrame(rows)
+    dghs["name"] = ""
+    certs = pd.DataFrame([c1, c2])
+    certs["url"] = ["u1", "u2"]
+    certs["fsc_status"] = "valid"
+    res = match_certificates(certs, dghs)
+    best = [dghs.iloc[r["scored"][0][1]]["name_address"] for r in res]
+    assert "Sunrise Hospital" in best[0] and res[0]["status"] == "confident", (best, res)
+    assert "Shivalik" in best[1], (best, res)
+    print("self_test passed. Match scores:", [(round(r["scored"][0][0], 1), r["status"]) for r in res])
+
+
+# %%
+if __name__ == "__main__":
+    self_test()
+
+
+
+result = successful!
