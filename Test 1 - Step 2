@@ -1,0 +1,23 @@
+Step 2: certs, dghs, review = run_phase1()
+
+What it does: It will first print robots.txt results for the two sites. True means allowed, and None means the check couldn't read the file, which isn't a failure. Then it discovers certificate URLs, fetches them slowly (about 1.5 seconds each), parses them, loads the registration PDF and writes match_review.csv.
+
+Result: robots.txt check (True = allowed, None = could not read):
+  https://delhi.gov.in/centralized-cos -> False
+  https://dgehs.delhi.gov.in/sites/default/files/inline-files/msnh_27.pdf -> False
+
+Discovering certificate URLs...
+  term='hospital' page=0: 104 new links
+  term='hospital' page=1: 94 new links
+  term='hospital' page=2: 0 new links
+  term='nursing home' page=0: 0 new links
+  term='maternity' page=0: 0 new links
+  term='clinic' page=0: 0 new links
+198 candidate URLs
+
+Meaning: Both robots.txt checks returned False, so please stop running the crawl for now. That result can mean two things:
+
+ - A real rule: the site's robots.txt disallows those paths.
+ - A server block: the server answered the robots.txt request with an error (401/403) and Python's parser treats that as "everything disallowed". Government sites often do this to scripts.
+
+what acutually happened: Servers were forbidden for bots - Under the Robots Exclusion Protocol (RFC 9309), a 4xx response like 403 counts as "unavailable"
