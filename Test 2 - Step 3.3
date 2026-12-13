@@ -1,0 +1,299 @@
+Fixing the small issues + quality:
+  - Fix the typo in Cell 7 -> un needed "w"
+  - Add new parser -> 
+  
+def parse_dghs_positioned(pdf_data):
+    """
+    Extract DGHS records using the horizontal positions
+    of the PDF columns. Handles multi-line names and addresses.
+    """
+    records = []
+
+    with pdfplumber.open(io.BytesIO(pdf_data)) as pdf:
+        for page_number, page in enumerate(pdf.pages, start=1):
+
+            words = page.extract_words(
+                x_tolerance=2,
+                y_tolerance=3,
+                keep_blank_chars=False
+            )
+
+            # Find the PIN column. Each PIN anchors one hospital row.
+            pins = []
+
+            for word in words:
+                x = word["x0"]
+                value = word["text"].strip()
+
+                if 320 <= x <= 360 and re.fullmatch(r"\d{6}", value):
+                    pins.append({
+                        "pin": value,
+                        "y": word["top"]
+                    })
+
+            pins.sort(key=lambda p: p["y"])
+
+            if not pins:
+                continue
+
+            # Each record occupies the vertical space between
+            # the midpoints of neighbouring PIN rows.
+            for i, anchor in enumerate(pins):
+
+                y = anchor["y"]
+
+                if i == 0:
+                    top_limit = 0
+                else:
+                    top_limit = (pins[i - 1]["y"] + y) / 2
+
+                if i == len(pins) - 1:
+                    bottom_limit = page.height
+                else:
+                    bottom_limit = (y + pins[i + 1]["y"]) / 2
+
+                row_words = [
+                    w for w in words
+                    if top_limit <= w["top"] < bottom_limit
+                ]
+
+                def column_text(x_min, x_max):
+                    selected = [
+                        w for w in row_words
+                        if x_min <= w["x0"] < x_max
+                    ]
+
+                    selected.sort(
+                        key=lambda w: (w["top"], w["x0"])
+                    )
+
+                    lines = []
+                    current_y = None
+                    current_line = []
+
+                    for w in selected:
+                        if current_y is None or abs(w["top"] - current_y) <= 3:
+                            current_line.append(w["text"])
+                            current_y = w["top"] if current_y is None else current_y
+                        else:
+                            lines.append(" ".join(current_line))
+                            current_line = [w["text"]]
+                            current_y = w["top"]
+
+                    if current_line:
+                        lines.append(" ".join(current_line))
+
+                    return clean_ws(" ".join(lines))
+
+                # Extract individual columns
+                name = column_text(78, 190)
+                address = column_text(190, 328)
+
+                # Extract serial number
+                serial = None
+
+                for w in row_words:
+                    if (
+                        45 <= w["x0"] < 78
+                        and re.fullmatch(r"\d{1,4}", w["text"])
+                    ):
+                        serial = w["text"]
+                        break
+
+                # Extract beds
+                beds = None
+                for w in row_words:
+                    if 375 <= w["x0"] < 415 and re.fullmatch(r"\d{1,3}", w["text"]):
+                        beds = w["text"]
+                        break
+
+                # Extract registration number
+                reg_no = None
+                for w in row_words:
+                    if 415 <= w["x0"] < 460 and re.fullmatch(r"\d{1,6}/?[A-Z]?", w["text"]):
+                        reg_no = w["text"]
+                        break
+
+                # Extract validity date
+                valid = None
+                for w in row_words:
+                    if 455 <= w["x0"] < 520 and VALID_DATE.fullmatch(w["text"]):
+                        valid = w["text"]
+                        break
+
+                # Skip incomplete rows rather than inventing values
+                if not anchor["pin"] or not valid:
+                    continue
+
+                records.append({
+                    "serial_no": serial,
+                    "name": name,
+                    "address": address,
+                    "pin": anchor["pin"],
+                    "beds": beds,
+                    "reg_no": reg_no,
+                    "valid_till": _parse_valid(valid),
+                    "name_address": clean_ws(f"{name} {address}"),
+                    "source": "positioned_pdf",
+                    "source_page": page_number
+                })
+
+    return records
+
+
+def load_dghs(cfg=CONFIG):
+    if cfg["dghs_local_path"]:
+        with open(cfg["dghs_local_path"], "rb") as f:
+            data = f.read()
+    else:
+        data = fetch(cfg["dghs_pdf_url"], binary=True, cfg=cfg)
+
+    rows = parse_dghs_positioned(data)
+
+    print("DGHS records extracted:", len(rows))
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        raise RuntimeError("No DGHS records extracted.")
+    return df
+
+
+
+  - Test the DGHS parser on its own -> 
+with open(CONFIG["dghs_local_path"], "rb") as f:
+    pdf_data = f.read()
+
+dghs_test = pd.DataFrame(parse_dghs_positioned(pdf_data))
+
+print("Total extracted records:", len(dghs_test))
+print("\nColumn names:")
+print(dghs_test.columns.tolist())
+
+display(dghs_test.head(20))
+
+result = success! (table 3.3.1)
+
+
+  - Check Cloud Nine specifically ->
+  
+cloudnine = dghs_test[
+    dghs_test["name"].str.contains(
+        "Cloud Nine",
+        case=False,
+        na=False
+    )
+]
+
+display(cloudnine)
+
+result = success! (table 3.3.2)
+
+
+
+
+
+
+quality check for the DGHS hospital database:
+
+# Find rows that look like PDF headings rather than hospitals
+header_rows = dghs_test[
+    dghs_test["name"].str.contains(
+        "LIST OF REGISTERED|NURSING HOMES WITH DETAILS|FUNCTIONAL",
+        case=False,
+        na=False
+    )
+]
+
+print("Possible header rows:", len(header_rows))
+display(header_rows)
+
+# Check for missing hospital names or addresses
+print("Blank names:", dghs_test["name"].fillna("").str.strip().eq("").sum())
+print("Blank addresses:", dghs_test["address"].fillna("").str.strip().eq("").sum())
+
+# Check for repeated serial numbers
+serials = pd.to_numeric(dghs_test["serial_no"], errors="coerce")
+duplicates = dghs_test[serials.isin(serials[serials.duplicated(keep=False)])]
+
+print("Rows with repeated serial numbers:", len(duplicates))
+display(duplicates.sort_values("serial_no").head(30))
+
+# Check the serial number range
+print("Lowest serial:", serials.min())
+print("Highest serial:", serials.max())
+print("Unique serial numbers:", serials.nunique())
+
+
+result (table 3.3.3):
+
+1. Possible header rows: 1
+Needs fixing
+The parser accidentally read the PDF's column headings as a hospital record.
+
+2. Blank names and addresses: 0
+Good
+Every extracted row has a name and address
+
+3. Rows with repeated serial numbers: 8
+These eight rows are actually showing 'None' for their serial numbers, as you can see in the screenshot.
+The parser has extracted their hospital names and addresses, but hasn't identified their serial numbers.
+
+
+
+
+editing table layout:
+
+import pdfplumber
+import re
+
+with open(CONFIG["dghs_local_path"], "rb") as f:
+    pdf_data = f.read()
+
+with pdfplumber.open(CONFIG["dghs_local_path"]) as pdf:
+    page = pdf.pages[41]  # Page 42
+    words = page.extract_words(
+        x_tolerance=2,
+        y_tolerance=3
+    )
+
+    print("Words in the serial-number column:")
+    for w in sorted(words, key=lambda x: x["top"]):
+        if w["x0"] < 85:
+            print(
+                w["text"],
+                "x:", round(w["x0"], 1),
+                "y:", round(w["top"], 1)
+            )
+
+result = shows placement of words
+
+
+final check:
+
+dghs_clean = dghs_test[
+    dghs_test["name"].str.contains(
+        "LIST OF REGISTERED FUNCTIONAL",
+        case=False,
+        na=False
+    ) == False
+].copy()
+
+dghs_clean.to_csv("dghs_cleaned.csv", index=False)
+
+print("Cleaned DGHS records:", len(dghs_clean))
+print("Ready for matching!")
+
+reusult: Cleaned DGHS records: 1177
+Ready for matching!
+
+
+This checks that the fire certificate data is ready and that we have the hospital names, addresses and expiry dates:
+
+print("Fire certificate records:", len(certs))
+print("\nAvailable columns:")
+print(certs.columns.tolist())
+
+display(certs.head(5))
+
+
