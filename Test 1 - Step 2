@@ -21,3 +21,5 @@ Meaning: Both robots.txt checks returned False, so please stop running the crawl
  - A server block: the server answered the robots.txt request with an error (401/403) and Python's parser treats that as "everything disallowed". Government sites often do this to scripts.
 
 what acutually happened: Servers were forbidden for bots - Under the Robots Exclusion Protocol (RFC 9309), a 4xx response like 403 counts as "unavailable"
+
+what this means - re do the code to make sure i can manually upload all the documents and start test 2.
