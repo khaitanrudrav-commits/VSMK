@@ -3,8 +3,8 @@ display(certs.head())
 display(dghs.head(15))
 display(review.head())
 
-What this does - lets me upload a zip file with the certifications and forms it into a list
-issue: only checking the main zip folder, not folders inside it.
+//What this does - lets me upload a zip file with the certifications and forms it into a list
+//issue: only checking the main zip folder, not folders inside it.
 
 fix: 
 
