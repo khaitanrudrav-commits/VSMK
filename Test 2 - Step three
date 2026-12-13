@@ -1,0 +1,33 @@
+print("CERTIFICATES")
+print("Total records:", len(certs))
+print("Columns:", list(certs.columns))
+display(certs.head(10))
+
+print("\nDGHS REGISTRATION RECORDS")
+print("Total records:", len(dghs))
+print("Columns:", list(dghs.columns))
+display(dghs.head(10))
+
+print("\nMATCHING REVIEW")
+print("Total records:", len(review))
+print("Columns:", list(review.columns))
+display(review.head(20))
+
+what is does: Checks what the code found (table 2.3 on google drive)
+
+what else to address:
+
+1. DGHS registration parser
+Needs fixing
+
+the dghs_rows.csv has 1,172 rows, but:
+- name is empty in all rows.
+- address is empty in all rows.
+- Hospital names and addresses are mixed together in name_address.
+- Some rows appear to have shifted text, so simply splitting the column may produce incorrect records.
+We need to fix the original PDF extraction
+
+2. Fire certificate collection
+Incomplete sample
+
+The fire_certificates.csv currently contains only one certificate, for Cloudnine Hospital. The extraction worked but need more certificates to test matching properly
